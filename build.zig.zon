@@ -40,6 +40,10 @@
             .url = "https://github.com/libtom/tomsfastmath/releases/download/v0.13.1/tfm-0.13.1.tar.xz",
             .hash = "N-V-__8AAGs7HgAxOXTQoAc98yC0MR3GgmDqzLryhjddloZT",
         },
+        .zbor = .{
+            .url = "https://codeberg.org/r4gus/zbor/archive/0.21.2.tar.gz",
+            .hash = "zbor-0.21.2-kr-CoPF7AwAU2EqWqJzgxd1jHhpaaRBK0_c1LCgiwTbn",
+        },
     },
     // Specifies the set of files and directories that are included in this package.
     // Only files and directories listed here are included in the `hash` that
