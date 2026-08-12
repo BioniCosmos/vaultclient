@@ -19,7 +19,7 @@ const Sha256 = crypto.hash.sha2.Sha256;
 const c = @import("c");
 const zbor = @import("zbor");
 
-var session = struct { receive: [32]u8 }{ .receive = undefined };
+var session = struct { receive: [32]u8, send: [32]u8 }{ .receive = undefined, .send = undefined };
 var session_key: [64]u8 = undefined;
 
 pub fn main(init: process.Init) !void {
@@ -57,6 +57,45 @@ pub fn main(init: process.Init) !void {
                 mem.writeInt(u64, nonce[4..], p.nonce, .big);
                 try Aes256Gcm.decrypt(plaintext, ciphertext, tag, &.{}, nonce, session.receive);
                 log.debug("receive inner: {s}", .{plaintext});
+
+                const message = try json.parseFromSlice(
+                    Message,
+                    allocator,
+                    plaintext,
+                    .{ .ignore_unknown_fields = true },
+                );
+                defer message.deinit();
+
+                if (mem.eql(u8, message.value.request_type, "DiscoverRequest")) {
+                    const result = try json.parseFromSlice(json.Value, allocator,
+                        \\{ "Ok": { "version": "1.0.0" } }
+                    , .{});
+                    defer result.deinit();
+                    const reply = try json.Stringify.valueAlloc(allocator, Message{
+                        .request_type = message.value.request_type,
+                        .request_id = message.value.request_id,
+                        .result = result.value,
+                    }, .{});
+                    defer allocator.free(reply);
+
+                    var reply_nonce: [Aes256Gcm.nonce_length]u8 = .{0} ** Aes256Gcm.nonce_length;
+                    mem.writeInt(u64, reply_nonce[4..], p.nonce + 1, .big);
+
+                    const cipher_reply = try allocator.alloc(u8, reply.len + Aes256Gcm.tag_length);
+                    defer allocator.free(cipher_reply);
+                    Aes256Gcm.encrypt(
+                        cipher_reply[0..reply.len],
+                        cipher_reply[reply.len..][0..16],
+                        reply,
+                        &.{},
+                        reply_nonce,
+                        session.send,
+                    );
+
+                    try sendIPC(allocator, .{ .TransportFrame = .{ .payload = cipher_reply, .nonce = p.nonce + 1 } });
+                } else {
+                    log.err("unsupported message type: {s}", .{message.value.request_type});
+                }
             },
             else => log.err("invalid payload type: {}", .{payload}),
         }
@@ -116,7 +155,7 @@ pub fn main(init: process.Init) !void {
 
 const IPCMessage = struct {
     type: []const u8,
-    message: struct { destination: json.Value, payload: []const u8 },
+    message: struct { destination: json.Value, payload: []const u8, topic: ?[]const u8 = undefined },
     originalSource: ?[]const u8 = undefined,
 };
 
@@ -127,6 +166,8 @@ const Payload = union(enum) {
 };
 
 const HandshakeStart = struct { ciphersuite: []const u8, noise_frame: [65]u8 };
+
+const Message = struct { request_type: []const u8, request_id: []const u8, result: ?json.Value = undefined };
 
 fn establish(allocator: mem.Allocator, io: Io, payload: HandshakeStart) !void {
     const local_priv = P256.scalar.random(io, .little);
@@ -158,6 +199,7 @@ fn establish(allocator: mem.Allocator, io: Io, payload: HandshakeStart) !void {
     var transport: [64]u8 = undefined;
     HkdfSha256.expand(&transport, "", HkdfSha256.extract(sub[0..32], &.{}));
     session.receive = transport[0..32].*;
+    session.send = transport[32..].*;
 
     var tag: [Aes256Gcm.tag_length]u8 = undefined;
     Aes256Gcm.encrypt(&.{}, &tag, &.{}, &h, .{0} ** Aes256Gcm.nonce_length, sub[32..].*);
@@ -368,7 +410,11 @@ fn sendIPC(allocator: mem.Allocator, message: Payload) !void {
 
     const encoded = try json.Stringify.valueAlloc(allocator, IPCMessage{
         .type = "forwarded-bitwarden-ipc-message",
-        .message = .{ .destination = destination.value, .payload = writer.written() },
+        .message = .{
+            .destination = destination.value,
+            .payload = writer.written(),
+            .topic = if (message == .TransportFrame) "RpcResponseMessage" else null,
+        },
         .originalSource = "DesktopRenderer",
     }, .{});
     defer allocator.free(encoded);
