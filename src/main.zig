@@ -10,16 +10,10 @@ const log = std.log;
 const math = std.math;
 const mem = std.mem;
 const process = std.process;
-const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
-const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
 const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
-const P256 = crypto.ecc.P256;
-const Sha256 = crypto.hash.sha2.Sha256;
 
 const c = @import("c");
-const zbor = @import("zbor");
 
-var session = struct { receive: [32]u8, send: [32]u8 }{ .receive = undefined, .send = undefined };
 var session_key: [64]u8 = undefined;
 
 pub fn main(init: process.Init) !void {
@@ -37,174 +31,57 @@ pub fn main(init: process.Init) !void {
         const raw = try in.take(try in.takeInt(u32, .little));
         log.info("receive: {s}", .{raw});
 
-        const ipcMessage = try json.parseFromSlice(IPCMessage, allocator, raw, .{ .ignore_unknown_fields = true });
-        defer ipcMessage.deinit();
+        const wrapper = try json.parseFromSlice(ReceiveWrapper, allocator, raw, .{});
+        defer wrapper.deinit();
 
-        const payload = try zbor.parse(
-            Payload,
-            try zbor.DataItem.new(ipcMessage.value.message.payload),
-            .{ .allocator = init.arena.allocator() },
-        );
-        defer _ = init.arena.reset(.free_all);
-        switch (payload) {
-            .HandshakeStart => |p| try establish(allocator, io, p),
-            .TransportFrame => |p| {
-                const ciphertext = p.payload[0 .. p.payload.len - 16];
-                const tag = p.payload[p.payload.len - 16 ..][0..16].*;
-                const plaintext = try allocator.alloc(u8, ciphertext.len);
-                defer allocator.free(plaintext);
-                var nonce: [Aes256Gcm.nonce_length]u8 = .{0} ** Aes256Gcm.nonce_length;
-                mem.writeInt(u64, nonce[4..], p.nonce, .big);
-                try Aes256Gcm.decrypt(plaintext, ciphertext, tag, &.{}, nonce, session.receive);
-                log.debug("receive inner: {s}", .{plaintext});
+        if (wrapper.value.message.object.contains("command")) {
+            const message = try json.parseFromValue(Receive, allocator, wrapper.value.message, .{});
+            defer message.deinit();
 
-                const message = try json.parseFromSlice(
-                    Message,
-                    allocator,
-                    plaintext,
-                    .{ .ignore_unknown_fields = true },
-                );
-                defer message.deinit();
+            if (mem.eql(u8, message.value.command, "setupEncryption")) {
+                try setupEncryption(allocator, io, &message.value, wrapper.value.appId);
+            }
+        } else {
+            const enc = try json.parseFromValue(
+                EncString.Fields,
+                allocator,
+                wrapper.value.message,
+                .{ .ignore_unknown_fields = true },
+            );
+            defer enc.deinit();
 
-                if (mem.eql(u8, message.value.request_type, "DiscoverRequest")) {
-                    const result = try json.parseFromSlice(json.Value, allocator,
-                        \\{ "Ok": { "version": "1.0.0" } }
-                    , .{});
-                    defer result.deinit();
-                    const reply = try json.Stringify.valueAlloc(allocator, Message{
-                        .request_type = message.value.request_type,
-                        .request_id = message.value.request_id,
-                        .result = result.value,
-                    }, .{});
-                    defer allocator.free(reply);
+            const message = try decryptMessage(allocator, &enc.value, &session_key);
+            defer message.deinit();
 
-                    var reply_nonce: [Aes256Gcm.nonce_length]u8 = .{0} ** Aes256Gcm.nonce_length;
-                    mem.writeInt(u64, reply_nonce[4..], p.nonce + 1, .big);
-
-                    const cipher_reply = try allocator.alloc(u8, reply.len + Aes256Gcm.tag_length);
-                    defer allocator.free(cipher_reply);
-                    Aes256Gcm.encrypt(
-                        cipher_reply[0..reply.len],
-                        cipher_reply[reply.len..][0..16],
-                        reply,
-                        &.{},
-                        reply_nonce,
-                        session.send,
-                    );
-
-                    try sendIPC(allocator, .{ .TransportFrame = .{ .payload = cipher_reply, .nonce = p.nonce + 1 } });
-                } else {
-                    log.err("unsupported message type: {s}", .{message.value.request_type});
+            if (mem.eql(u8, message.value.command, "getBiometricsStatus") or
+                mem.eql(u8, message.value.command, "getBiometricsStatusForUser"))
+            {
+                try sendInner(allocator, io, .{
+                    .command = message.value.command,
+                    .messageId = message.value.messageId,
+                    .response = .{ .integer = 0 },
+                }, wrapper.value.appId);
+            } else if (mem.eql(u8, message.value.command, "unlockWithBiometricsForUser")) {
+                var auth = BiometricAuth{ .io = io };
+                c.perform_biometric_auth(&BiometricAuth.afterAuth, &auth);
+                auth.wait();
+                if (auth.err) |err| {
+                    log.err("unlock: {s}", .{err});
+                    continue;
                 }
-            },
-            else => log.err("invalid payload type: {}", .{payload}),
+
+                const userKey = try readUserKey(allocator);
+                defer allocator.free(userKey);
+
+                try sendInner(allocator, io, .{
+                    .command = message.value.command,
+                    .messageId = message.value.messageId,
+                    .response = .{ .bool = true },
+                    .userKeyB64 = userKey,
+                }, wrapper.value.appId);
+            }
         }
-
-        // const wrapper = try json.parseFromSlice(ReceiveWrapper, allocator, raw, .{});
-        // defer wrapper.deinit();
-
-        // if (wrapper.value.message.object.contains("command")) {
-        //     const message = try json.parseFromValue(Receive, allocator, wrapper.value.message, .{});
-        //     defer message.deinit();
-
-        //     if (mem.eql(u8, message.value.command, "setupEncryption")) {
-        //         try setupEncryption(allocator, io, &message.value, wrapper.value.appId);
-        //     }
-        // } else {
-        //     const enc = try json.parseFromValue(
-        //         EncString.Fields,
-        //         allocator,
-        //         wrapper.value.message,
-        //         .{ .ignore_unknown_fields = true },
-        //     );
-        //     defer enc.deinit();
-
-        //     const message = try decryptMessage(allocator, &enc.value, &session_key);
-        //     defer message.deinit();
-
-        //     if (mem.eql(u8, message.value.command, "getBiometricsStatus") or
-        //         mem.eql(u8, message.value.command, "getBiometricsStatusForUser"))
-        //     {
-        //         try sendInner(allocator, io, .{
-        //             .command = message.value.command,
-        //             .messageId = message.value.messageId,
-        //             .response = .{ .integer = 0 },
-        //         }, wrapper.value.appId);
-        //     } else if (mem.eql(u8, message.value.command, "unlockWithBiometricsForUser")) {
-        //         var auth = BiometricAuth{ .io = io };
-        //         c.perform_biometric_auth(&BiometricAuth.afterAuth, &auth);
-        //         auth.wait();
-        //         if (auth.err) |err| {
-        //             log.err("unlock: {s}", .{err});
-        //             continue;
-        //         }
-
-        //         const userKey = try readUserKey(allocator);
-        //         defer allocator.free(userKey);
-
-        //         try sendInner(allocator, io, .{
-        //             .command = message.value.command,
-        //             .messageId = message.value.messageId,
-        //             .response = .{ .bool = true },
-        //             .userKeyB64 = userKey,
-        //         }, wrapper.value.appId);
-        //     }
-        // }
     }
-}
-
-const IPCMessage = struct {
-    type: []const u8,
-    message: struct { destination: json.Value, payload: []const u8, topic: ?[]const u8 = undefined },
-    originalSource: ?[]const u8 = undefined,
-};
-
-const Payload = union(enum) {
-    HandshakeStart: HandshakeStart,
-    HandshakeFinish: [81]u8,
-    TransportFrame: struct { payload: []const u8, nonce: u64 },
-};
-
-const HandshakeStart = struct { ciphersuite: []const u8, noise_frame: [65]u8 };
-
-const Message = struct { request_type: []const u8, request_id: []const u8, result: ?json.Value = undefined };
-
-fn establish(allocator: mem.Allocator, io: Io, payload: HandshakeStart) !void {
-    const local_priv = P256.scalar.random(io, .little);
-    const local = try P256.basePoint.mul(local_priv, .little);
-    const remote = try P256.fromSec1(&payload.noise_frame);
-    const shared = try remote.mul(local_priv, .little);
-
-    var h0: [32]u8 = .{0} ** 32;
-    @memcpy(h0[0..27], "Noise_NN_P256_AESGCM_SHA256");
-
-    var hasher = Sha256.init(.{});
-    hasher.update(&h0);
-    var h = hasher.finalResult();
-    hasher = Sha256.init(.{});
-    hasher.update(&h);
-    hasher.update(&remote.toUncompressedSec1());
-    h = hasher.finalResult();
-    hasher = Sha256.init(.{});
-    hasher.update(&h);
-    h = hasher.finalResult();
-    hasher = Sha256.init(.{});
-    hasher.update(&h);
-    hasher.update(&local.toUncompressedSec1());
-    h = hasher.finalResult();
-
-    var sub: [64]u8 = undefined;
-    HkdfSha256.expand(&sub, "", HkdfSha256.extract(&h0, &shared.affineCoordinates().x.toBytes(.big)));
-
-    var transport: [64]u8 = undefined;
-    HkdfSha256.expand(&transport, "", HkdfSha256.extract(sub[0..32], &.{}));
-    session.receive = transport[0..32].*;
-    session.send = transport[32..].*;
-
-    var tag: [Aes256Gcm.tag_length]u8 = undefined;
-    Aes256Gcm.encrypt(&.{}, &tag, &.{}, &h, .{0} ** Aes256Gcm.nonce_length, sub[32..].*);
-
-    try sendIPC(allocator, Payload{ .HandshakeFinish = local.toUncompressedSec1() ++ tag });
 }
 
 const EncString = struct {
@@ -397,37 +274,6 @@ fn sendInner(allocator: mem.Allocator, io: Io, message: SendInner, appId: []cons
 
 var stdout_buf: [1024]u8 = undefined;
 var stdout_writer: Io.File.Writer = undefined;
-
-fn sendIPC(allocator: mem.Allocator, message: Payload) !void {
-    var writer = Io.Writer.Allocating.init(allocator);
-    defer writer.deinit();
-    try zbor.stringify(message, .{}, &writer.writer);
-
-    const destination = try json.parseFromSlice(json.Value, allocator,
-        \\{ "BrowserBackground": { "id": { "Id": 1 } } }
-    , .{});
-    defer destination.deinit();
-
-    const encoded = try json.Stringify.valueAlloc(allocator, IPCMessage{
-        .type = "forwarded-bitwarden-ipc-message",
-        .message = .{
-            .destination = destination.value,
-            .payload = writer.written(),
-            .topic = if (message == .TransportFrame) "RpcResponseMessage" else null,
-        },
-        .originalSource = "DesktopRenderer",
-    }, .{});
-    defer allocator.free(encoded);
-
-    if (encoded.len > math.maxInt(u32)) {
-        return error.MaxPayloadSizeExceeded;
-    }
-    try stdout_writer.interface.writeInt(u32, @intCast(encoded.len), .little);
-
-    log.info("send: {s}", .{encoded});
-    try stdout_writer.interface.writeAll(encoded);
-    try stdout_writer.interface.flush();
-}
 
 fn send(allocator: mem.Allocator, message: Send) !void {
     const encoded = try json.Stringify.valueAlloc(allocator, message, .{});

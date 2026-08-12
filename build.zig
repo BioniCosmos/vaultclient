@@ -110,13 +110,7 @@ pub fn build(b: *std.Build) !void {
             // definition if desireable (e.g. firmware for embedded devices).
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "c", .module = c.createModule() },
-                .{
-                    .name = "zbor",
-                    .module = b.dependency("zbor", .{ .target = target, .optimize = optimize }).module("zbor"),
-                },
-            },
+            .imports = &.{.{ .name = "c", .module = c.createModule() }},
         }),
     });
 
