@@ -150,7 +150,6 @@ fn setupEncryption(allocator: mem.Allocator, io: Io, message: *const Receive, ap
     var secret: [64]u8 = undefined;
     io.random(&secret);
     session_key = secret;
-    log.debug("key: {s}", .{fmt.bytesToHex(secret, .lower)});
 
     var ciphertext_store: [512]u8 = undefined;
     const ciphertext = try rsaEncrypt(&secret, &public_key, &ciphertext_store);
