@@ -27,6 +27,13 @@ pub fn main(init: process.Init) !void {
     const in = &reader.interface;
     stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
 
+    const startup =
+        \\{ "command": "connected", "clientId": 1 }
+    ;
+    try stdout_writer.interface.writeInt(u32, startup.len, .little);
+    try stdout_writer.interface.writeAll(startup);
+    try stdout_writer.flush();
+
     while (true) {
         const raw = try in.take(try in.takeInt(u32, .little));
         log.info("receive: {s}", .{raw});
