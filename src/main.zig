@@ -19,6 +19,7 @@ const Sha256 = crypto.hash.sha2.Sha256;
 const c = @import("c");
 const zbor = @import("zbor");
 
+var session = struct { receive: [32]u8 }{ .receive = undefined };
 var session_key: [64]u8 = undefined;
 
 pub fn main(init: process.Init) !void {
@@ -36,46 +37,29 @@ pub fn main(init: process.Init) !void {
         const raw = try in.take(try in.takeInt(u32, .little));
         log.info("receive: {s}", .{raw});
 
-        const ipcMessage = try json.parseFromSlice(IPCMessage, allocator, raw, .{});
+        const ipcMessage = try json.parseFromSlice(IPCMessage, allocator, raw, .{ .ignore_unknown_fields = true });
         defer ipcMessage.deinit();
 
-        const noise = try zbor.parse(
-            NoiseRequest,
+        const payload = try zbor.parse(
+            Payload,
             try zbor.DataItem.new(ipcMessage.value.message.payload),
-            .{ .allocator = allocator },
+            .{ .allocator = init.arena.allocator() },
         );
-        const local_priv = P256.scalar.random(io, .little);
-        const local = try P256.basePoint.mul(local_priv, .little);
-        const remote = try P256.fromSec1(noise.HandshakeStart.noise_frame);
-        const shared = try remote.mul(local_priv, .little);
-
-        var h0: [32]u8 = .{0} ** 32;
-        @memcpy(h0[0..27], "Noise_NN_P256_AESGCM_SHA256");
-        var hasher = Sha256.init(.{});
-        hasher = Sha256.init(.{});
-        hasher.update(&h0);
-        var h = hasher.finalResult();
-        hasher = Sha256.init(.{});
-        hasher.update(&h);
-        hasher.update(&remote.toUncompressedSec1());
-        h = hasher.finalResult();
-        hasher = Sha256.init(.{});
-        hasher.update(&h);
-        h = hasher.finalResult();
-        hasher = Sha256.init(.{});
-        hasher.update(&h);
-        hasher.update(&local.toUncompressedSec1());
-        h = hasher.finalResult();
-
-        const primary = HkdfSha256.extract(&h0, &shared.affineCoordinates().x.toBytes(.big));
-        var sub: [64]u8 = undefined;
-        HkdfSha256.expand(&sub, "", primary);
-        const temp_key = sub[32..];
-
-        var tag: [Aes256Gcm.tag_length]u8 = undefined;
-        Aes256Gcm.encrypt(&.{}, &tag, &.{}, &h, .{0} ** Aes256Gcm.nonce_length, temp_key.*);
-
-        try sendIPC(allocator, NoiseResponse{ .HandshakeFinish = &local.toUncompressedSec1() ++ tag });
+        defer _ = init.arena.reset(.free_all);
+        switch (payload) {
+            .HandshakeStart => |p| try establish(allocator, io, p),
+            .TransportFrame => |p| {
+                const ciphertext = p.payload[0 .. p.payload.len - 16];
+                const tag = p.payload[p.payload.len - 16 ..][0..16].*;
+                const plaintext = try allocator.alloc(u8, ciphertext.len);
+                defer allocator.free(plaintext);
+                var nonce: [Aes256Gcm.nonce_length]u8 = .{0} ** Aes256Gcm.nonce_length;
+                mem.writeInt(u64, nonce[4..], p.nonce, .big);
+                try Aes256Gcm.decrypt(plaintext, ciphertext, tag, &.{}, nonce, session.receive);
+                log.debug("receive inner: {s}", .{plaintext});
+            },
+            else => log.err("invalid payload type: {}", .{payload}),
+        }
 
         // const wrapper = try json.parseFromSlice(ReceiveWrapper, allocator, raw, .{});
         // defer wrapper.deinit();
@@ -135,8 +119,51 @@ const IPCMessage = struct {
     message: struct { destination: json.Value, payload: []const u8 },
     originalSource: ?[]const u8 = undefined,
 };
-const NoiseRequest = struct { HandshakeStart: struct { ciphersuite: []const u8, noise_frame: []const u8 } };
-const NoiseResponse = struct { HandshakeFinish: []const u8 };
+
+const Payload = union(enum) {
+    HandshakeStart: HandshakeStart,
+    HandshakeFinish: [81]u8,
+    TransportFrame: struct { payload: []const u8, nonce: u64 },
+};
+
+const HandshakeStart = struct { ciphersuite: []const u8, noise_frame: [65]u8 };
+
+fn establish(allocator: mem.Allocator, io: Io, payload: HandshakeStart) !void {
+    const local_priv = P256.scalar.random(io, .little);
+    const local = try P256.basePoint.mul(local_priv, .little);
+    const remote = try P256.fromSec1(&payload.noise_frame);
+    const shared = try remote.mul(local_priv, .little);
+
+    var h0: [32]u8 = .{0} ** 32;
+    @memcpy(h0[0..27], "Noise_NN_P256_AESGCM_SHA256");
+
+    var hasher = Sha256.init(.{});
+    hasher.update(&h0);
+    var h = hasher.finalResult();
+    hasher = Sha256.init(.{});
+    hasher.update(&h);
+    hasher.update(&remote.toUncompressedSec1());
+    h = hasher.finalResult();
+    hasher = Sha256.init(.{});
+    hasher.update(&h);
+    h = hasher.finalResult();
+    hasher = Sha256.init(.{});
+    hasher.update(&h);
+    hasher.update(&local.toUncompressedSec1());
+    h = hasher.finalResult();
+
+    var sub: [64]u8 = undefined;
+    HkdfSha256.expand(&sub, "", HkdfSha256.extract(&h0, &shared.affineCoordinates().x.toBytes(.big)));
+
+    var transport: [64]u8 = undefined;
+    HkdfSha256.expand(&transport, "", HkdfSha256.extract(sub[0..32], &.{}));
+    session.receive = transport[0..32].*;
+
+    var tag: [Aes256Gcm.tag_length]u8 = undefined;
+    Aes256Gcm.encrypt(&.{}, &tag, &.{}, &h, .{0} ** Aes256Gcm.nonce_length, sub[32..].*);
+
+    try sendIPC(allocator, Payload{ .HandshakeFinish = local.toUncompressedSec1() ++ tag });
+}
 
 const EncString = struct {
     const Self = @This();
@@ -329,18 +356,19 @@ fn sendInner(allocator: mem.Allocator, io: Io, message: SendInner, appId: []cons
 var stdout_buf: [1024]u8 = undefined;
 var stdout_writer: Io.File.Writer = undefined;
 
-fn sendIPC(allocator: mem.Allocator, message: NoiseResponse) !void {
+fn sendIPC(allocator: mem.Allocator, message: Payload) !void {
     var writer = Io.Writer.Allocating.init(allocator);
+    defer writer.deinit();
     try zbor.stringify(message, .{}, &writer.writer);
+
+    const destination = try json.parseFromSlice(json.Value, allocator,
+        \\{ "BrowserBackground": { "id": { "Id": 1 } } }
+    , .{});
+    defer destination.deinit();
+
     const encoded = try json.Stringify.valueAlloc(allocator, IPCMessage{
         .type = "forwarded-bitwarden-ipc-message",
-        .message = .{ .destination = .{
-            .object = try .init(allocator, &.{"BrowserBackground"}, &.{.{
-                .object = try .init(allocator, &.{"id"}, &.{.{
-                    .object = try .init(allocator, &.{"Id"}, &.{.{ .integer = 1 }}),
-                }}),
-            }}),
-        }, .payload = writer.written() },
+        .message = .{ .destination = destination.value, .payload = writer.written() },
         .originalSource = "DesktopRenderer",
     }, .{});
     defer allocator.free(encoded);

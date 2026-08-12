@@ -1,0 +1,23 @@
+zbor/src/parse.zig
+@@ -482,8 +482,8 @@
+             if (unionInfo.tag_type) |_| {
+                 // try each union field until we find one that matches
+                 inline for (unionInfo.fields) |u_field| {
+-                    if (parse(u_field.type, item, options)) |value| {
+-                        return @unionInit(T, u_field.name, value);
++                    if (parse(@Struct(.auto, null, &.{u_field.name}, &.{u_field.type}, &.{.{}}), item, options)) |value| {
++                        return @unionInit(T, u_field.name, @field(value, u_field.name));
+                     } else |err| {
+                         // Bubble up error.OutOfMemory
+                         // Parsing some types won't have OutOfMemory in their
+@@ -870,7 +870,10 @@
+             if (info.tag_type) |UnionTagType| {
+                 inline for (info.fields) |u_field| {
+                     if (value == @field(UnionTagType, u_field.name)) {
+-                        try stringify(@field(value, u_field.name), options, out);
++                        var wrapper: @Struct(.auto, null, &.{u_field.name}, &.{u_field.type}, &.{.{}}) = undefined;
++                        @field(wrapper, u_field.name) = @field(value, u_field.name);
++                        try stringify(wrapper, options, out);
+                         break;
+                     }
+                 }
