@@ -40,7 +40,13 @@ pub fn main(init: process.Init) !void {
         ) catch |err| if (err == Io.Reader.Error.EndOfStream) break else return err;
         log.info("receive: {s}", .{raw});
 
-        const wrapper = try json.parseFromSlice(ReceiveWrapper, allocator, raw, .{});
+        const wrapper = json.parseFromSlice(ReceiveWrapper, allocator, raw, .{}) catch |err|
+            if (err == json.ParseFromValueError.UnknownField) {
+                log.warn("unsupported protocol", .{});
+                continue;
+            } else {
+                return err;
+            };
         defer wrapper.deinit();
 
         if (wrapper.value.message.object.contains("command")) {
