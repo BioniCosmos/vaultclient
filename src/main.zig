@@ -35,7 +35,9 @@ pub fn main(init: process.Init) !void {
     try stdout_writer.flush();
 
     while (true) {
-        const raw = try in.take(try in.takeInt(u32, .little));
+        const raw = in.take(
+            in.takeInt(u32, .little) catch |err| if (err == Io.Reader.Error.EndOfStream) break else return err,
+        ) catch |err| if (err == Io.Reader.Error.EndOfStream) break else return err;
         log.info("receive: {s}", .{raw});
 
         const wrapper = try json.parseFromSlice(ReceiveWrapper, allocator, raw, .{});
