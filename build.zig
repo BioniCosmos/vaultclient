@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) !void {
     math.root_module.addIncludePath(math_dep.path("src/headers"));
 
     {
-        var dir = try (try math_dep.path("src").getPath4(b, null)).openDir(io, "", .{ .iterate = true });
+        const dir = try math_dep.builder.root.openDir(io, "src", .{ .iterate = true });
         defer dir.close(io);
         var walker = try dir.walkSelectively(b.allocator);
         defer walker.deinit();
@@ -41,9 +41,9 @@ pub fn build(b: *std.Build) !void {
             if (entry.kind == .directory and !std.mem.eql(u8, entry.basename, "generators")) {
                 try walker.enter(io, entry);
             } else if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".c")) {
-                const path = try entry.dir.realPathFileAlloc(io, entry.basename, b.allocator);
-                math.root_module.addCSourceFile(.{ .file = .{ .cwd_relative = path } });
-                b.allocator.free(path);
+                math.root_module.addCSourceFile(
+                    .{ .file = math_dep.path(b.pathJoin(&.{ "src", entry.path })) },
+                );
             }
         }
     }
@@ -62,16 +62,16 @@ pub fn build(b: *std.Build) !void {
     crypto.root_module.addCMacro("LTC_SOURCE", "");
 
     {
-        var dir = try (try crypto_dep.path("src").getPath4(b, null)).openDir(io, "", .{ .iterate = true });
+        const dir = try crypto_dep.builder.root.openDir(io, "src", .{ .iterate = true });
         defer dir.close(io);
         var walker = try dir.walk(b.allocator);
         defer walker.deinit();
 
         while (try walker.next(io)) |entry| {
             if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".c")) {
-                const path = try entry.dir.realPathFileAlloc(io, entry.basename, b.allocator);
-                crypto.root_module.addCSourceFile(.{ .file = .{ .cwd_relative = path } });
-                b.allocator.free(path);
+                crypto.root_module.addCSourceFile(
+                    .{ .file = crypto_dep.path(b.pathJoin(&.{ "src", entry.path })) },
+                );
             }
         }
     }
@@ -148,9 +148,7 @@ pub fn build(b: *std.Build) !void {
 
     // This allows the user to pass arguments to the application in the build
     // command itself, like this: `zig build run -- arg1 arg2 etc`
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     // Creates an executable that will run `test` blocks from the executable's
     // root module. Note that test executables only test one module at a time,
