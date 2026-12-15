@@ -22,7 +22,6 @@ const zbor = @import("zbor");
 var session_key: [64]u8 = undefined;
 
 pub fn main(init: process.Init) !void {
-    // const allocator = init.gpa;
     const arena = init.arena;
     const io = init.io;
 
@@ -59,7 +58,7 @@ pub fn main(init: process.Init) !void {
         defer _ = arena.reset(.free_all);
         const item = try zbor.DataItem.new(ipc_message.value.message.payload);
         const frame = try zbor.parse(Frame, item, .{ .allocator = arena.allocator() });
-        log.info("frame = {}", .{frame});
+        log.info("> frame = {}", .{frame});
 
         switch (frame) {
             .HandshakeStart => try send(arena.allocator(), out, try handshake(io, &frame.HandshakeStart, &state), null),
@@ -81,67 +80,49 @@ pub fn main(init: process.Init) !void {
                         req.response_topic,
                     );
                 }
+                if (mem.eql(u8, req.request_type, "GetBiometricsStatus")) {
+                    try send(
+                        arena.allocator(),
+                        out,
+                        try encrypt(
+                            arena.allocator(),
+                            RPCResponseMessage([]const u8){
+                                .result = .{ .Ok = "Available" },
+                                .request_id = req.request_id,
+                                .request_type = req.request_type,
+                            },
+                            &state,
+                        ),
+                        req.response_topic,
+                    );
+                }
+                if (mem.eql(u8, req.request_type, "UnlockBiometrics")) {
+                    var auth = BiometricAuth{ .io = io };
+                    c.perform_biometric_auth(&BiometricAuth.afterAuth, &auth);
+                    auth.wait();
+                    if (auth.err) |err| {
+                        log.err("unlock: {s}", .{err});
+                        continue;
+                    }
+                    const user_key = try readUserKey(arena.allocator());
+                    try send(
+                        arena.allocator(),
+                        out,
+                        try encrypt(
+                            arena.allocator(),
+                            RPCResponseMessage(struct { user_key: []const u8 }){
+                                .result = .{ .Ok = .{ .user_key = user_key } },
+                                .request_id = req.request_id,
+                                .request_type = req.request_type,
+                            },
+                            &state,
+                        ),
+                        req.response_topic,
+                    );
+                }
             },
             else => log.err("invalid frame", .{}),
         }
-
-        // const wrapper = json.parseFromSlice(ReceiveWrapper, allocator, raw, .{}) catch |err|
-        //     if (err == json.ParseFromValueError.UnknownField) {
-        //         log.warn("unsupported protocol", .{});
-        //         continue;
-        //     } else {
-        //         return err;
-        //     };
-        // defer wrapper.deinit();
-
-        // if (wrapper.value.message.object.contains("command")) {
-        //     const message = try json.parseFromValue(Receive, allocator, wrapper.value.message, .{});
-        //     defer message.deinit();
-
-        //     if (mem.eql(u8, message.value.command, "setupEncryption")) {
-        //         try setupEncryption(allocator, io, &message.value, wrapper.value.appId);
-        //     }
-        // } else {
-        //     const enc = try json.parseFromValue(
-        //         EncString.Fields,
-        //         allocator,
-        //         wrapper.value.message,
-        //         .{ .ignore_unknown_fields = true },
-        //     );
-        //     defer enc.deinit();
-
-        //     const message = try decryptMessage(allocator, &enc.value, &session_key);
-        //     defer message.deinit();
-
-        //     if (mem.eql(u8, message.value.command, "getBiometricsStatus") or
-        //         mem.eql(u8, message.value.command, "getBiometricsStatusForUser"))
-        //     {
-        //         try sendInner(allocator, io, .{
-        //             .command = message.value.command,
-        //             .messageId = message.value.messageId,
-        //             .response = .{ .integer = 0 },
-        //         }, wrapper.value.appId);
-        //     } else if (mem.eql(u8, message.value.command, "unlockWithBiometricsForUser")) {
-        //         var auth = BiometricAuth{ .io = io };
-        //         c.perform_biometric_auth(&BiometricAuth.afterAuth, &auth);
-        //         auth.wait();
-        //         if (auth.err) |err| {
-        //             log.err("unlock: {s}", .{err});
-        //             continue;
-        //         }
-
-        //         const userKey = try readUserKey(allocator);
-        //         defer allocator.free(userKey);
-
-        //         try sendInner(allocator, io, .{
-        //             .command = message.value.command,
-        //             .messageId = message.value.messageId,
-        //             .response = .{ .bool = true },
-        //             .userKeyB64 = userKey,
-        //         }, wrapper.value.appId);
-        //     }
-        // }
-
     }
 }
 
@@ -346,7 +327,7 @@ fn decrypt(arena: mem.Allocator, transport: *const TransportFrame, state: *State
 
     try Aes256Gcm.decrypt(req_json, req_json, tag, "", nonce, state.rx_key);
     state.rx_nonce = math.add(u64, state.rx_nonce, 1) catch return Error.NonceExhausted;
-    log.info("req = {s}", .{req_json});
+    log.info("> req = {s}", .{req_json});
 
     const req = try json.parseFromSlice(
         RPCRequestMessage,
@@ -360,6 +341,7 @@ fn decrypt(arena: mem.Allocator, transport: *const TransportFrame, state: *State
 fn encrypt(allocator: mem.Allocator, res: anytype, state: *State) !Frame {
     const res_json = try json.Stringify.valueAlloc(allocator, res, .{});
     defer allocator.free(res_json);
+    log.info("< res = {s}", .{res_json});
 
     const nonce = state.tx_nonce;
     var nonce_bytes: [Aes256Gcm.nonce_length]u8 = @splat(0);
