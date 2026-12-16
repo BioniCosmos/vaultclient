@@ -4,13 +4,16 @@ const crypto = std.crypto;
 const debug = std.debug;
 const fmt = std.fmt;
 const heap = std.heap;
+const http = std.http;
 const Io = std.Io;
 const json = std.json;
 const log = std.log;
 const math = std.math;
 const mem = std.mem;
+const posix = std.posix;
 const process = std.process;
 const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
+const argon2 = crypto.pwhash.argon2;
 const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
 const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
 const P256 = crypto.ecc.P256;
@@ -25,8 +28,6 @@ pub fn main(init: process.Init) !void {
     const arena = init.arena;
     const io = init.io;
 
-    try initCrypto();
-
     const max_input_size = 2048;
     var in_buf: [max_input_size]u8 = undefined;
     var stdin = Io.File.stdin().reader(io, &in_buf);
@@ -34,6 +35,13 @@ pub fn main(init: process.Init) !void {
     var out_buf: [1024]u8 = undefined;
     var stdout = Io.File.stdout().writer(io, &out_buf);
     const out = &stdout.interface;
+
+    try initCrypto();
+
+    const args = try init.minimal.args.toSlice(arena.allocator());
+    if (args.len > 1 and mem.eql(u8, args[1], "login")) {
+        return login(arena.allocator(), io, out, in);
+    }
 
     const startup =
         \\{ "command": "connected" }
@@ -61,7 +69,12 @@ pub fn main(init: process.Init) !void {
         log.info("> frame = {}", .{frame});
 
         switch (frame) {
-            .HandshakeStart => try send(arena.allocator(), out, try handshake(io, &frame.HandshakeStart, &state), null),
+            .HandshakeStart => try send(
+                arena.allocator(),
+                out,
+                try handshake(io, &frame.HandshakeStart, &state),
+                null,
+            ),
             .TransportFrame => {
                 const req = try decrypt(arena.allocator(), &frame.TransportFrame, &state);
                 if (mem.eql(u8, req.request_type, "DiscoverRequest")) {
@@ -126,7 +139,16 @@ pub fn main(init: process.Init) !void {
     }
 }
 
-const Error = error{ MaxInputSizeExceeded, UnsupportedNoiseProto, NonceMismatch, NonceExhausted };
+const Error = error{
+    MaxInputSizeExceeded,
+    UnsupportedNoiseProto,
+    NonceMismatch,
+    NonceExhausted,
+    Server,
+    UnsupportedKDF,
+    UnsupportedEncString,
+    MACMismatch,
+};
 const State = struct {
     rx_key: [32]u8 = undefined,
     tx_key: [32]u8 = undefined,
@@ -151,7 +173,11 @@ const Endpoint = union(enum) {
     BrowserBackground: struct { id: struct { Id: i32 } },
     DesktopRenderer,
 
-    pub fn jsonParse(allocator: mem.Allocator, source: *json.Scanner, options: json.ParseOptions) !Self {
+    pub fn jsonParse(
+        allocator: mem.Allocator,
+        source: *json.Scanner,
+        options: json.ParseOptions,
+    ) !Self {
         switch (try source.peekNextTokenType()) {
             .string => {
                 const token = try source.nextAlloc(allocator, .alloc_if_needed);
@@ -314,7 +340,11 @@ fn handshake(io: Io, message: *const HandshakeStartMessage, state: *State) !Fram
     return .{ .HandshakeFinish = .{ .items = out } };
 }
 
-fn decrypt(arena: mem.Allocator, transport: *const TransportFrame, state: *State) !RPCRequestMessage {
+fn decrypt(
+    arena: mem.Allocator,
+    transport: *const TransportFrame,
+    state: *State,
+) !RPCRequestMessage {
     if (transport.nonce != state.rx_nonce) {
         return Error.NonceMismatch;
     }
@@ -451,7 +481,11 @@ const BiometricAuth = struct {
 
 fn readUserKey(allocator: mem.Allocator) ![]const u8 {
     var keys = [_]?*const anyopaque{ c.kSecClass, c.kSecAttrLabel, c.kSecReturnData };
-    var values = [_]?*const anyopaque{ c.kSecClassGenericPassword, c.CFSTR("Bitwarden_biometric"), c.kCFBooleanTrue };
+    var values = [_]?*const anyopaque{
+        c.kSecClassGenericPassword,
+        c.CFSTR("Bitwarden_biometric"),
+        c.kCFBooleanTrue,
+    };
     const query = c.CFDictionaryCreate(null, &keys, &values, 3, null, null);
     defer c.CFRelease(query);
 
@@ -567,6 +601,175 @@ fn send(arena: mem.Allocator, out: *Io.Writer, frame: Frame, topic: ?[]const u8)
     log.info("< {s}", .{ipc_message});
 }
 
+fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader) !void {
+    var arena = heap.ArenaAllocator.init(base_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    try out.print("self-host server URL: ", .{});
+    try out.flush();
+    const server = try allocator.dupe(u8, (try in.takeDelimiter('\n')).?);
+
+    try out.print("email: ", .{});
+    try out.flush();
+    const email = try allocator.dupe(u8, (try in.takeDelimiter('\n')).?);
+    defer crypto.secureZero(u8, email);
+
+    try out.print("password: ", .{});
+    try out.flush();
+    const stdin = Io.File.stdin().handle;
+    const original_attrs = try posix.tcgetattr(stdin);
+    var attrs = original_attrs;
+    attrs.lflag.ECHO = false;
+    try posix.tcsetattr(stdin, .NOW, attrs);
+    defer posix.tcsetattr(stdin, .NOW, original_attrs) catch {};
+    const password = try allocator.dupe(u8, (try in.takeDelimiter('\n')).?);
+    defer crypto.secureZero(u8, password);
+
+    try out.print("\n", .{});
+    try out.flush();
+
+    var client = http.Client{ .allocator = allocator, .io = io };
+    defer client.deinit();
+
+    var uri = try std.Uri.parse(allocator.print("{}/identity/accounts/prelogin", .{server}));
+    var body = Io.Writer.Allocating.init(allocator);
+    const payload = try allocator.print("{{ \"email\": \"{s}\" }}", .{email});
+    var res = try client.fetch(.{
+        .response_writer = &body.writer,
+        .location = .{ .uri = uri },
+        .method = .POST,
+        .payload = payload,
+        .headers = .{ .content_type = .{ .override = "application/json" } },
+    });
+    if (res.status != .ok) {
+        log.debug("\n{s}", .{body.written()});
+        log.err("failed to query user’s KDF settings", .{});
+        return Error.Server;
+    }
+    const kdf = (try json.parseFromSlice(
+        struct { kdf: u8, kdfIterations: u32, kdfMemory: u32, kdfParallelism: u24 },
+        allocator,
+        body.written(),
+        .{ .ignore_unknown_fields = true },
+    )).value;
+    if (kdf.kdf != 1) {
+        log.err("unsupported KDF algorithm: {}", .{kdf.kdf});
+        return Error.UnsupportedKDF;
+    }
+
+    var email_hash: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(email, &email_hash, .{});
+    var master_key: [32]u8 = undefined;
+    defer crypto.secureZero(u8, &master_key);
+    try argon2.kdf(
+        allocator,
+        &master_key,
+        password,
+        &email_hash,
+        .{ .t = kdf.kdfIterations, .m = kdf.kdfMemory * 1024, .p = kdf.kdfParallelism },
+        .argon2id,
+        io,
+    );
+
+    var password_hash: [32]u8 = undefined;
+    defer crypto.secureZero(u8, &password_hash);
+    try crypto.pwhash.pbkdf2(&password_hash, &master_key, password, 1, HmacSha256);
+    const password_hash_base64 = try crypto.codecs.base64.encode(
+        try allocator.alloc(u8, crypto.codecs.base64.encodedLen(password_hash.len, .{})),
+        &password_hash,
+        .{},
+    );
+    defer crypto.secureZero(u8, @constCast(password_hash_base64));
+
+    uri.path = .{ .raw = "/identity/connect/token" };
+    body = Io.Writer.Allocating.init(allocator);
+    res = try client.fetch(.{
+        .response_writer = &body.writer,
+        .location = .{ .uri = uri },
+        .method = .POST,
+        .payload = try percent_encode(allocator, &.{
+            .{ "grant_type", "password" },
+            .{ "client_id", "" },
+            .{ "password", password_hash_base64 },
+            .{ "scope", "api offline_access" },
+            .{ "username", email },
+            .{ "device_identifier", "" },
+            .{ "device_name", "" },
+            .{ "device_type", "" },
+        }),
+        .headers = .{ .content_type = .{ .override = "application/x-www-form-urlencoded" } },
+    });
+    if (res.status != .ok) {
+        log.debug("\n{s}", .{body.written()});
+        log.err("failed to query `user_key`", .{});
+        return Error.Server;
+    }
+    const user_key_enc_str = (try json.parseFromSlice(
+        struct { Key: []const u8 },
+        allocator,
+        body.written(),
+        .{ .ignore_unknown_fields = true },
+    )).value.Key;
+
+    if (user_key_enc_str[0] != '2') {
+        log.err(
+            "The `user_key` is encrypted with unsupported encryption algorithm. ({})",
+            .{user_key_enc_str[0]},
+        );
+        return Error.UnsupportedEncString;
+    }
+    var parts = mem.splitScalar(u8, user_key_enc_str[2..], '|');
+    const iv_base64 = parts.next().?;
+    const encrypted_user_key_base64 = parts.next().?;
+    const mac_base64 = parts.next().?;
+
+    const iv = try crypto.codecs.base64.decode(
+        try allocator.alloc(u8, try crypto.codecs.base64.decodedLen(iv_base64.len, .{})),
+        iv_base64,
+        .{},
+    );
+    const user_key = @constCast(try crypto.codecs.base64.decode(
+        try allocator.alloc(
+            u8,
+            try crypto.codecs.base64.decodedLen(encrypted_user_key_base64.len, .{}),
+        ),
+        encrypted_user_key_base64,
+        .{},
+    ));
+    defer crypto.secureZero(u8, user_key);
+    const mac = try crypto.codecs.base64.decode(
+        try allocator.alloc(u8, try crypto.codecs.base64.decodedLen(mac_base64.len, .{})),
+        mac_base64,
+        .{},
+    );
+
+    var enc_key: [32]u8 = undefined;
+    var mac_key: [32]u8 = undefined;
+    HkdfSha256.expand(&enc_key, "enc", master_key);
+    HkdfSha256.expand(&mac_key, "mac", master_key);
+    defer crypto.secureZero(u8, &enc_key);
+
+    var hmac = HmacSha256.init(&mac_key);
+    hmac.update(iv);
+    hmac.update(user_key);
+    if (!crypto.timing_safe.eql(
+        [HmacSha256.mac_length]u8,
+        hmac.finalResult(),
+        mac[0..HmacSha256.mac_length].*,
+    )) {
+        return Error.MACMismatch;
+    }
+
+    const user_key_base64 = try crypto.codecs.base64.encode(
+        try allocator.alloc(u8, crypto.codecs.base64.encodedLen(user_key.len, .{})),
+        try aesDecrypt(user_key, &enc_key, iv[0..16]),
+        .{},
+    );
+    defer crypto.secureZero(u8, @constCast(user_key_base64));
+    log.debug("key = {s}", .{user_key_base64});
+}
+
 fn base64Encode(allocator: mem.Allocator, raw: []const u8) ![]const u8 {
     const encoded = try allocator.alloc(u8, base64.standard.Encoder.calcSize(raw.len));
     return base64.standard.Encoder.encode(encoded, raw);
@@ -578,9 +781,33 @@ fn base64Decode(allocator: mem.Allocator, encoded: []const u8) ![]const u8 {
     return raw;
 }
 
+fn percent_encode(
+    allocator: mem.Allocator,
+    queries: []const struct { []const u8, []const u8 },
+) ![]const u8 {
+    var alloc_writer = Io.Writer.Allocating.init(allocator);
+    defer alloc_writer.deinit();
+    const writer = &alloc_writer.writer;
+    for (queries, 0..) |query, i| {
+        if (i > 0) {
+            try writer.writeByte('&');
+        }
+        const k, const v = query;
+        try std.Uri.Component.formatEscaped(.{ .raw = k }, writer);
+        try writer.writeByte('=');
+        try std.Uri.Component.formatEscaped(.{ .raw = v }, writer);
+    }
+    return alloc_writer.toOwnedSlice();
+}
+
 // crypto utilities
 
-const CryptoError = error{ Encryption, Decryption, InvalidPadding, InvalidKey } || mem.Allocator.Error;
+const CryptoError = error{
+    Encryption,
+    Decryption,
+    InvalidPadding,
+    InvalidKey,
+} || mem.Allocator.Error;
 
 fn rsaEncrypt(plaintext: []const u8, public_key: []const u8, ciphertext_buf: []u8) CryptoError![]const u8 {
     var err = c.CRYPT_OK;
