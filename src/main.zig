@@ -148,6 +148,7 @@ const Error = error{
     UnsupportedKDF,
     UnsupportedEncString,
     MACMismatch,
+    Keychain,
 };
 const State = struct {
     rx_key: [32]u8 = undefined,
@@ -504,15 +505,56 @@ fn readUserKey(allocator: mem.Allocator) ![]const u8 {
 
         var buf: [256]u8 = undefined;
         if (c.CFStringGetCString(err, &buf, buf.len, c.kCFStringEncodingUTF8) == c.true) {
-            log.err("readSecret: {s}", .{mem.sliceTo(&buf, 0)});
+            log.err("readUserKey: {s}", .{mem.sliceTo(&buf, 0)});
         } else {
-            log.err("readSecret: {}", .{status});
+            log.err("readUserKey: {}", .{status});
         }
 
-        return error.SecretQuery;
+        return Error.Keychain;
     }
 
     return allocator.dupe(u8, mem.span(c.CFDataGetBytePtr(@ptrCast(@alignCast(item)))));
+}
+
+fn addUserKey(key: []const u8) !void {
+    const key_data = c.CFDataCreateWithBytesNoCopy(
+        null,
+        key.ptr,
+        @intCast(key.len),
+        c.kCFAllocatorNull,
+    );
+    defer c.CFRelease(key_data);
+    var keys = [_]?*const anyopaque{
+        c.kSecClass,
+        c.kSecAttrAccount,
+        c.kSecAttrService,
+        c.kSecAttrLabel,
+        c.kSecValueData,
+    };
+    var values = [_]?*const anyopaque{
+        c.kSecClassGenericPassword,
+        c.CFSTR("0_user_biometric"),
+        c.CFSTR("Bitwarden_biometric"),
+        c.CFSTR("Bitwarden_biometric"),
+        key_data,
+    };
+    const attrs = c.CFDictionaryCreate(null, &keys, &values, keys.len, null, null);
+    defer c.CFRelease(attrs);
+
+    const status = c.SecItemAdd(attrs, null);
+    if (status != c.errSecSuccess) {
+        const err = c.SecCopyErrorMessageString(status, c.nil);
+        defer c.CFRelease(err);
+
+        var buf: [256]u8 = undefined;
+        if (c.CFStringGetCString(err, &buf, buf.len, c.kCFStringEncodingUTF8) == c.TRUE) {
+            log.err("addUserKey: {s}", .{mem.sliceTo(&buf, 0)});
+        } else {
+            log.err("addUserKey: {}", .{status});
+        }
+
+        return Error.Keychain;
+    }
 }
 
 fn decryptMessage(allocator: mem.Allocator, enc: *const EncString.Fields, key: *const [64]u8) !json.Parsed(Receive) {
@@ -632,7 +674,7 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
     var client = http.Client{ .allocator = allocator, .io = io };
     defer client.deinit();
 
-    var uri = try std.Uri.parse(allocator.print("{}/identity/accounts/prelogin", .{server}));
+    var uri = try std.Uri.parse(try allocator.print("{s}/identity/accounts/prelogin", .{server}));
     var body = Io.Writer.Allocating.init(allocator);
     const payload = try allocator.print("{{ \"email\": \"{s}\" }}", .{email});
     var res = try client.fetch(.{
@@ -767,7 +809,7 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
         .{},
     );
     defer crypto.secureZero(u8, @constCast(user_key_base64));
-    log.debug("key = {s}", .{user_key_base64});
+    try addUserKey(user_key_base64);
 }
 
 fn base64Encode(allocator: mem.Allocator, raw: []const u8) ![]const u8 {
