@@ -149,6 +149,7 @@ const Error = error{
     UnsupportedEncString,
     MACMismatch,
     Keychain,
+    CFUnknown,
 };
 const State = struct {
     rx_key: [32]u8 = undefined,
@@ -516,14 +517,30 @@ fn readUserKey(allocator: mem.Allocator) ![]const u8 {
     return allocator.dupe(u8, mem.span(c.CFDataGetBytePtr(@ptrCast(@alignCast(item)))));
 }
 
-fn addUserKey(key: []const u8) !void {
+fn addUserKey(id: []const u8, key: []const u8) !void {
+    const account = c.CFStringCreateWithFormat(
+        null,
+        null,
+        c.CFSTR("%.*s_user_biometric"),
+        id.len,
+        id.ptr,
+    );
+    if (account == null) {
+        return Error.CFUnknown;
+    }
+    defer c.CFRelease(account);
+
     const key_data = c.CFDataCreateWithBytesNoCopy(
         null,
         key.ptr,
         @intCast(key.len),
         c.kCFAllocatorNull,
     );
+    if (key_data == null) {
+        return Error.CFUnknown;
+    }
     defer c.CFRelease(key_data);
+
     var keys = [_]?*const anyopaque{
         c.kSecClass,
         c.kSecAttrAccount,
@@ -533,26 +550,29 @@ fn addUserKey(key: []const u8) !void {
     };
     var values = [_]?*const anyopaque{
         c.kSecClassGenericPassword,
-        c.CFSTR("0_user_biometric"),
+        account,
         c.CFSTR("Bitwarden_biometric"),
         c.CFSTR("Bitwarden_biometric"),
         key_data,
     };
     const attrs = c.CFDictionaryCreate(null, &keys, &values, keys.len, null, null);
+    if (attrs == null) {
+        return Error.CFUnknown;
+    }
     defer c.CFRelease(attrs);
 
     const status = c.SecItemAdd(attrs, null);
     if (status != c.errSecSuccess) {
         const err = c.SecCopyErrorMessageString(status, c.nil);
-        defer c.CFRelease(err);
-
-        var buf: [256]u8 = undefined;
-        if (c.CFStringGetCString(err, &buf, buf.len, c.kCFStringEncodingUTF8) == c.TRUE) {
-            log.err("addUserKey: {s}", .{mem.sliceTo(&buf, 0)});
-        } else {
-            log.err("addUserKey: {}", .{status});
+        if (err != null) {
+            defer c.CFRelease(err);
+            var buf: [256]u8 = undefined;
+            if (c.CFStringGetCString(err, &buf, buf.len, c.kCFStringEncodingUTF8) == c.TRUE) {
+                log.err("addUserKey: {s}", .{mem.sliceTo(&buf, 0)});
+                return Error.Keychain;
+            }
         }
-
+        log.err("addUserKey: {}", .{status});
         return Error.Keychain;
     }
 }
@@ -747,13 +767,23 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
         log.err("failed to query `user_key`", .{});
         return Error.Server;
     }
-    const user_key_enc_str = (try json.parseFromSlice(
-        struct { Key: []const u8 },
+    const user = (try json.parseFromSlice(
+        struct { Key: []const u8, access_token: []const u8 },
         allocator,
         body.written(),
         .{ .ignore_unknown_fields = true },
-    )).value.Key;
+    )).value;
 
+    var access_key_parts = mem.splitScalar(u8, user.access_token, '.');
+    _ = access_key_parts.next();
+    const id = (try json.parseFromSlice(
+        struct { sub: []const u8 },
+        allocator,
+        try base64Decode(allocator, access_key_parts.next().?),
+        .{ .ignore_unknown_fields = true },
+    )).value.sub;
+
+    const user_key_enc_str = user.Key;
     if (user_key_enc_str[0] != '2') {
         log.err(
             "The `user_key` is encrypted with unsupported encryption algorithm. ({})",
@@ -761,10 +791,10 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
         );
         return Error.UnsupportedEncString;
     }
-    var parts = mem.splitScalar(u8, user_key_enc_str[2..], '|');
-    const iv_base64 = parts.next().?;
-    const encrypted_user_key_base64 = parts.next().?;
-    const mac_base64 = parts.next().?;
+    var user_key_enc_str_parts = mem.splitScalar(u8, user_key_enc_str[2..], '|');
+    const iv_base64 = user_key_enc_str_parts.next().?;
+    const encrypted_user_key_base64 = user_key_enc_str_parts.next().?;
+    const mac_base64 = user_key_enc_str_parts.next().?;
 
     const iv = try crypto.codecs.base64.decode(
         try allocator.alloc(u8, try crypto.codecs.base64.decodedLen(iv_base64.len, .{})),
@@ -809,7 +839,7 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
         .{},
     );
     defer crypto.secureZero(u8, @constCast(user_key_base64));
-    try addUserKey(user_key_base64);
+    try addUserKey(id, user_key_base64);
 }
 
 fn base64Encode(allocator: mem.Allocator, raw: []const u8) ![]const u8 {
