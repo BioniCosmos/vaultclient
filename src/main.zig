@@ -572,12 +572,12 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
         log.err("failed to query user’s KDF settings", .{});
         return Error.Server;
     }
-    const kdf = (try json.parseFromSlice(
+    const kdf = try json.parseFromSliceLeaky(
         struct { kdf: u8, kdfIterations: u32, kdfMemory: u32, kdfParallelism: u24 },
         allocator,
         body.written(),
         .{ .ignore_unknown_fields = true },
-    )).value;
+    );
     if (kdf.kdf != 1) {
         log.err("unsupported KDF algorithm: {}", .{kdf.kdf});
         return Error.UnsupportedKDF;
@@ -626,19 +626,19 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
         log.err("failed to query `user_key`", .{});
         return Error.Server;
     }
-    const user = (try json.parseFromSlice(
+    const user = try json.parseFromSliceLeaky(
         struct { Key: []const u8, access_token: []const u8 },
         allocator,
         body.written(),
         .{ .ignore_unknown_fields = true },
-    )).value;
+    );
 
     var access_key_parts = mem.splitScalar(u8, user.access_token, '.');
     _ = access_key_parts.next();
     const id = (try json.parseFromSlice(
         struct { sub: []const u8 },
         allocator,
-        try base64Decode(access_key_parts.next().?, .{ .allocator = allocator }),
+        try base64Decode(access_key_parts.next().?, null, .{ .allocator = allocator }),
         .{ .ignore_unknown_fields = true },
     )).value.sub;
 
@@ -655,25 +655,10 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
     const encrypted_user_key_base64 = user_key_enc_str_parts.next().?;
     const mac_base64 = user_key_enc_str_parts.next().?;
 
-    const iv = try crypto.codecs.base64.decode(
-        try allocator.alloc(u8, try crypto.codecs.base64.decodedLen(iv_base64.len, .{})),
-        iv_base64,
-        .{},
-    );
-    const user_key = @constCast(try crypto.codecs.base64.decode(
-        try allocator.alloc(
-            u8,
-            try crypto.codecs.base64.decodedLen(encrypted_user_key_base64.len, .{}),
-        ),
-        encrypted_user_key_base64,
-        .{},
-    ));
-    defer crypto.secureZero(u8, user_key);
-    const mac = try crypto.codecs.base64.decode(
-        try allocator.alloc(u8, try crypto.codecs.base64.decodedLen(mac_base64.len, .{})),
-        mac_base64,
-        .{},
-    );
+    const iv = try base64Decode(iv_base64, 16, .{ .constant_time = true });
+    var user_key = try base64Decode(encrypted_user_key_base64, 64 + 16, .{ .constant_time = true });
+    defer crypto.secureZero(u8, &user_key);
+    const mac = try base64Decode(mac_base64, HmacSha256.mac_length, .{ .constant_time = true });
 
     var enc_key: [32]u8 = undefined;
     var mac_key: [32]u8 = undefined;
@@ -682,22 +667,18 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
     defer crypto.secureZero(u8, &enc_key);
 
     var hmac = HmacSha256.init(&mac_key);
-    hmac.update(iv);
-    hmac.update(user_key);
-    if (!crypto.timing_safe.eql(
-        [HmacSha256.mac_length]u8,
-        hmac.finalResult(),
-        mac[0..HmacSha256.mac_length].*,
-    )) {
+    hmac.update(&iv);
+    hmac.update(&user_key);
+    if (!crypto.timing_safe.eql([HmacSha256.mac_length]u8, hmac.finalResult(), mac)) {
         return Error.MACMismatch;
     }
 
-    const user_key_base64 = try base64Encode(
-        try aesDecrypt(user_key, &enc_key, iv[0..16]),
-        .{ .constant_time = true, .allocator = allocator },
+    var user_key_base64 = try base64Encode(
+        (try aesDecrypt(&user_key, &enc_key, &iv))[0..64],
+        .{ .constant_time = true },
     );
-    defer crypto.secureZero(u8, @constCast(user_key_base64));
-    try addUserKey(id, user_key_base64);
+    defer crypto.secureZero(u8, &user_key_base64);
+    try addUserKey(id, &user_key_base64);
 }
 
 const Base64Options = struct {
@@ -754,9 +735,22 @@ fn base64Encode(in: anytype, options: Base64Options) !Base64EncodeOut(@TypeOf(in
     return out;
 }
 
-fn base64Decode(in: anytype, options: Base64Options) ![]u8 {
-    const out_len = try std.base64.standard.Decoder.calcSizeForSlice(in);
-    const out = try options.allocator.?.alloc(u8, out_len);
+fn Base64DecodeOut(out_len: ?comptime_int) type {
+    return if (out_len) |len| [len]u8 else []u8;
+}
+
+fn base64Decode(
+    in: []const u8,
+    out_len: ?comptime_int,
+    options: Base64Options,
+) !Base64DecodeOut(out_len) {
+    if (out_len) |len| {
+        var out: [len]u8 = undefined;
+        try options.decodeFn()(&out, in);
+        return out;
+    }
+    const len = try std.base64.standard.Decoder.calcSizeForSlice(in);
+    const out = try options.allocator.?.alloc(u8, len);
     try options.decodeFn()(out, in);
     return out;
 }
