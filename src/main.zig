@@ -1,8 +1,5 @@
 const std = @import("std");
-const base64 = std.base64;
 const crypto = std.crypto;
-const debug = std.debug;
-const fmt = std.fmt;
 const heap = std.heap;
 const http = std.http;
 const Io = std.Io;
@@ -11,9 +8,7 @@ const log = std.log;
 const math = std.math;
 const mem = std.mem;
 const posix = std.posix;
-const process = std.process;
 const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
-const argon2 = crypto.pwhash.argon2;
 const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
 const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
 const P256 = crypto.ecc.P256;
@@ -24,7 +19,7 @@ const zbor = @import("zbor");
 
 var session_key: [64]u8 = undefined;
 
-pub fn main(init: process.Init) !void {
+pub fn main(init: std.process.Init) !void {
     const arena = init.arena;
     const io = init.io;
 
@@ -592,7 +587,7 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
     Sha256.hash(email, &email_hash, .{});
     var master_key: [32]u8 = undefined;
     defer crypto.secureZero(u8, &master_key);
-    try argon2.kdf(
+    try crypto.pwhash.argon2.kdf(
         allocator,
         &master_key,
         password,
@@ -605,12 +600,8 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
     var password_hash: [32]u8 = undefined;
     defer crypto.secureZero(u8, &password_hash);
     try crypto.pwhash.pbkdf2(&password_hash, &master_key, password, 1, HmacSha256);
-    const password_hash_base64 = try crypto.codecs.base64.encode(
-        try allocator.alloc(u8, crypto.codecs.base64.encodedLen(password_hash.len, .{})),
-        &password_hash,
-        .{},
-    );
-    defer crypto.secureZero(u8, @constCast(password_hash_base64));
+    var password_hash_base64 = try base64Encode(&password_hash, .{ .constant_time = true });
+    defer crypto.secureZero(u8, &password_hash_base64);
 
     uri.path = .{ .raw = "/identity/connect/token" };
     body = Io.Writer.Allocating.init(allocator);
@@ -621,7 +612,7 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
         .payload = try percent_encode(allocator, &.{
             .{ "grant_type", "password" },
             .{ "client_id", "" },
-            .{ "password", password_hash_base64 },
+            .{ "password", &password_hash_base64 },
             .{ "scope", "api offline_access" },
             .{ "username", email },
             .{ "device_identifier", "" },
@@ -647,7 +638,7 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
     const id = (try json.parseFromSlice(
         struct { sub: []const u8 },
         allocator,
-        try base64Decode(allocator, access_key_parts.next().?),
+        try base64Decode(access_key_parts.next().?, .{ .allocator = allocator }),
         .{ .ignore_unknown_fields = true },
     )).value.sub;
 
@@ -701,24 +692,73 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
         return Error.MACMismatch;
     }
 
-    const user_key_base64 = try crypto.codecs.base64.encode(
-        try allocator.alloc(u8, crypto.codecs.base64.encodedLen(user_key.len, .{})),
+    const user_key_base64 = try base64Encode(
         try aesDecrypt(user_key, &enc_key, iv[0..16]),
-        .{},
+        .{ .constant_time = true, .allocator = allocator },
     );
     defer crypto.secureZero(u8, @constCast(user_key_base64));
     try addUserKey(id, user_key_base64);
 }
 
-fn base64Encode(allocator: mem.Allocator, raw: []const u8) ![]const u8 {
-    const encoded = try allocator.alloc(u8, base64.standard.Encoder.calcSize(raw.len));
-    return base64.standard.Encoder.encode(encoded, raw);
+const Base64Options = struct {
+    constant_time: bool = false,
+    allocator: ?mem.Allocator = null,
+
+    fn encodeFn(self: *const @This()) *const fn ([]u8, []const u8) void {
+        return if (self.constant_time) constantTimeEncode else encode;
+    }
+
+    fn encode(out: []u8, in: []const u8) void {
+        _ = std.base64.standard.Encoder.encode(out, in);
+    }
+
+    fn constantTimeEncode(out: []u8, in: []const u8) void {
+        _ = crypto.codecs.base64.encode(out, in, .{}) catch unreachable;
+    }
+
+    fn decodeFn(self: *const @This()) *const fn ([]u8, []const u8) std.base64.Error!void {
+        return if (self.constant_time) constantTimeDecode else decode;
+    }
+
+    fn decode(out: []u8, in: []const u8) !void {
+        _ = try std.base64.standard.Decoder.decode(out, in);
+    }
+
+    fn constantTimeDecode(out: []u8, in: []const u8) !void {
+        _ = try crypto.codecs.base64.decode(out, in, .{});
+    }
+};
+
+fn isArray(In: type) bool {
+    return @typeInfo(In).pointer.size == .one;
 }
 
-fn base64Decode(allocator: mem.Allocator, encoded: []const u8) ![]const u8 {
-    const raw = try allocator.alloc(u8, try base64.standard.Decoder.calcSizeForSlice(encoded));
-    try base64.standard.Decoder.decode(raw, encoded);
-    return raw;
+fn Base64EncodeOutArray(In: type) type {
+    const in_len = @typeInfo(@typeInfo(In).pointer.child).array.len;
+    return [std.base64.standard.Encoder.calcSize(in_len)]u8;
+}
+
+fn Base64EncodeOut(In: type) type {
+    return if (isArray(In)) Base64EncodeOutArray(In) else []u8;
+}
+
+fn base64Encode(in: anytype, options: Base64Options) !Base64EncodeOut(@TypeOf(in)) {
+    const In = @TypeOf(in);
+    if (comptime isArray(In)) {
+        var out: Base64EncodeOutArray(In) = undefined;
+        options.encodeFn()(&out, in);
+        return out;
+    }
+    const out = try options.allocator.?.alloc(u8, std.base64.standard.Encoder.calcSize(in.len));
+    options.encodeFn()(out, in);
+    return out;
+}
+
+fn base64Decode(in: anytype, options: Base64Options) ![]u8 {
+    const out_len = try std.base64.standard.Decoder.calcSizeForSlice(in);
+    const out = try options.allocator.?.alloc(u8, out_len);
+    try options.decodeFn()(out, in);
+    return out;
 }
 
 fn percent_encode(
