@@ -20,67 +20,7 @@ pub fn build(b: *std.Build) !void {
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
     // in this directory.
-
-    const io = b.graph.io;
-
-    const math_dep = b.dependency("tomsfastmath", .{});
-    const math = b.addLibrary(.{
-        .name = "tomsfastmath",
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize }),
-    });
-
-    math.root_module.addIncludePath(math_dep.path("src/headers"));
-
-    {
-        const dir = try math_dep.builder.root.openDir(io, "src", .{ .iterate = true });
-        defer dir.close(io);
-        var walker = try dir.walkSelectively(b.allocator);
-        defer walker.deinit();
-
-        while (try walker.next(io)) |entry| {
-            if (entry.kind == .directory and !std.mem.eql(u8, entry.basename, "generators")) {
-                try walker.enter(io, entry);
-            } else if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".c")) {
-                math.root_module.addCSourceFile(
-                    .{ .file = math_dep.path(b.pathJoin(&.{ "src", entry.path })) },
-                );
-            }
-        }
-    }
-
-    const crypto_dep = b.dependency("libtomcrypt", .{});
-    const crypto = b.addLibrary(.{
-        .name = "libtomcrypt",
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize }),
-    });
-
-    crypto.root_module.linkLibrary(math);
-    crypto.root_module.addIncludePath(math_dep.path("src/headers"));
-    crypto.root_module.addCMacro("TFM_DESC", "");
-
-    crypto.root_module.addIncludePath(crypto_dep.path("src/headers"));
-    crypto.root_module.addCMacro("LTC_SOURCE", "");
-
-    {
-        const dir = try crypto_dep.builder.root.openDir(io, "src", .{ .iterate = true });
-        defer dir.close(io);
-        var walker = try dir.walk(b.allocator);
-        defer walker.deinit();
-
-        while (try walker.next(io)) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".c")) {
-                crypto.root_module.addCSourceFile(
-                    .{ .file = crypto_dep.path(b.pathJoin(&.{ "src", entry.path })) },
-                );
-            }
-        }
-    }
-
-    const c = b.addTranslateC(.{ .root_source_file = b.path("src/c.h"), .target = target, .optimize = optimize });
-    c.addIncludePath(crypto_dep.path("src/headers"));
-    c.defineCMacro("TFM_DESC", null);
-    c.defineCMacro("_Nonnull", "");
-
+    //
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
     // to the module defined above, it's sometimes preferable to split business
@@ -111,7 +51,16 @@ pub fn build(b: *std.Build) !void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "c", .module = c.createModule() },
+                .{
+                    .name = "c",
+                    .module = b
+                        .addTranslateC(.{
+                            .root_source_file = b.path("src/c.h"),
+                            .target = target,
+                            .optimize = optimize,
+                        })
+                        .createModule(),
+                },
                 .{
                     .name = "zbor",
                     .module = b
@@ -122,11 +71,13 @@ pub fn build(b: *std.Build) !void {
         }),
     });
 
-    exe.root_module.linkLibrary(crypto);
     exe.root_module.linkFramework("CoreFoundation", .{});
     exe.root_module.linkFramework("LocalAuthentication", .{});
     exe.root_module.linkFramework("Security", .{});
-    exe.root_module.addCSourceFile(.{ .file = b.path("src/biometric.m"), .flags = &.{ "-fmodules", "-fobjc-arc" } });
+    exe.root_module.addCSourceFile(.{
+        .file = b.path("src/biometric.m"),
+        .flags = &.{ "-fmodules", "-fobjc-arc" },
+    });
 
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default

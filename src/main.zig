@@ -9,6 +9,7 @@ const log = std.log;
 const math = std.math;
 const mem = std.mem;
 const posix = std.posix;
+const Aes256 = crypto.core.aes.Aes256;
 const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
 const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
 const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
@@ -29,8 +30,6 @@ pub fn main(init: std.process.Init) !void {
     var out_buf: [1024]u8 = undefined;
     var stdout = Io.File.stdout().writer(io, &out_buf);
     const out = &stdout.interface;
-
-    try initCrypto();
 
     const args = try init.minimal.args.toSlice(arena.allocator());
     if (args.len > 1 and mem.eql(u8, args[1], "login")) {
@@ -135,20 +134,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-const Error = error{
-    MaxInputSizeExceeded,
-    UnsupportedNoiseProto,
-    NonceMismatch,
-    NonceExhausted,
-    Server,
-    UnsupportedKDF,
-    UnsupportedEncString,
-    MACMismatch,
-    Keychain,
-    CFUnknown,
-    NoUserKey,
-    InvalidUserKey,
-};
+const Error = error{ MaxInputSizeExceeded, UnsupportedNoiseProto, NonceMismatch, NonceExhausted, Server, UnsupportedKDF, UnsupportedEncString, MACMismatch, Keychain, CFUnknown, NoUserKey, InvalidUserKey, InvalidAESCiphertext, InvalidPKCS7Padding };
 const State = struct {
     rx_key: [32]u8 = undefined,
     tx_key: [32]u8 = undefined,
@@ -747,10 +733,8 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
         return Error.MACMismatch;
     }
 
-    var user_key_base64 = try base64Encode(
-        (try aesDecrypt(&user_key, &enc_key, &iv))[0..64],
-        .{ .constant_time = true },
-    );
+    const len = try aes256CBCDecrypt(&user_key, enc_key, &iv);
+    var user_key_base64 = try base64Encode(user_key[0..len][0..64], .{ .constant_time = true });
     defer crypto.secureZero(u8, &user_key_base64);
     try addUserKey(id, &user_key_base64);
 }
@@ -848,55 +832,38 @@ fn percent_encode(
     return alloc_writer.toOwnedSlice();
 }
 
-// crypto utilities
+const block_size = Aes256.block.block_length;
 
-const CryptoError = error{ Decryption, InvalidPadding };
-
-fn aesDecrypt(ciphertext: []u8, key: *const [32]u8, iv: *const [16]u8) CryptoError![]const u8 {
-    var err = c.CRYPT_OK;
-    var cbc: c.symmetric_CBC = undefined;
-    err = c.cbc_start(c.find_cipher("aes"), iv, key, key.len, 14, &cbc);
-    if (err != c.CRYPT_OK) {
-        log.err("aesDecrypt: {s}", .{c.error_to_string(err)});
-        return CryptoError.Decryption;
+fn aes256CBCDecrypt(data: []u8, key: [Aes256.key_bits / 8]u8, iv: *const [block_size]u8) !usize {
+    if (data.len == 0 or data.len % block_size != 0) {
+        return Error.InvalidAESCiphertext;
     }
-
-    err = c.cbc_decrypt(ciphertext.ptr, ciphertext.ptr, ciphertext.len, &cbc);
-    if (err != c.CRYPT_OK) {
-        log.err("aesDecrypt: {s}", .{c.error_to_string(err)});
-        return CryptoError.Decryption;
+    const ctx = Aes256.initDec(key);
+    var i: usize = 0;
+    var block = data[i .. i + block_size][0..block_size];
+    var prev_cipher = block.*;
+    ctx.decrypt(block, block);
+    @memcpy(block, &Aes256.block.fromBytes(block).xorBytes(iv));
+    i += block_size;
+    while (i < data.len) {
+        block = data[i .. i + block_size][0..block_size];
+        const current_cipher = block.*;
+        ctx.decrypt(block, block);
+        @memcpy(block, &Aes256.block.fromBytes(block).xorBytes(&prev_cipher));
+        prev_cipher = current_cipher;
+        i += block_size;
     }
-
-    err = c.cbc_done(&cbc);
-    if (err != c.CRYPT_OK) {
-        log.err("aesDecrypt: {s}", .{c.error_to_string(err)});
-        return CryptoError.Decryption;
-    }
-
-    return pkcs7Unpad(ciphertext);
+    return pkcs7Unpad(data);
 }
 
-fn pkcs7Unpad(data: []const u8) CryptoError![]const u8 {
-    if (data.len == 0) {
-        return data;
-    }
-
+fn pkcs7Unpad(data: []const u8) !usize {
     const len = data[data.len - 1];
     if (len == 0 or len > data.len) {
-        return CryptoError.InvalidPadding;
+        return Error.InvalidPKCS7Padding;
     }
-
     const start = data.len - len;
     if (!mem.allEqual(u8, data[start..], len)) {
-        return CryptoError.InvalidPadding;
+        return Error.InvalidPKCS7Padding;
     }
-    return data[0..start];
-}
-
-fn initCrypto() !void {
-    c.ltc_mp = c.tfm_desc;
-
-    if (c.register_cipher(&c.aes_desc) == -1) {
-        return error.RegisterCipher;
-    }
+    return start;
 }
