@@ -17,12 +17,15 @@ const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
 const P256 = crypto.ecc.P256;
 const Sha256 = crypto.hash.sha2.Sha256;
 
+const build = @import("build");
 const c = @import("c");
 const zbor = @import("zbor");
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena;
     const io = init.io;
+
+    const app = "VaultClient " ++ build.version;
 
     const max_input_size = 2048;
     var in_buf: [max_input_size]u8 = undefined;
@@ -43,6 +46,24 @@ pub fn main(init: std.process.Init) !void {
                 return deleteManifest(arena.allocator(), io, home);
             }
             return manifest(arena.allocator(), io, home);
+        }
+        if (mem.eql(u8, args[1], "help") or
+            mem.eql(u8, args[1], "-h") or
+            mem.eql(u8, args[1], "--help"))
+        {
+            try out.print(
+                \\{s}
+                \\
+                \\Without any subcommands or arguments, the programme will work on the agent mode.
+                \\
+                \\Commands:
+                \\  login                     Log in your Bitwarden account, retrive the information, and store it to Keychain.
+                \\  manifest [-d/--delete]    Create or delete the native messaging host manifest file for Chrome.
+                \\  help/-h/--help            Display this help message.
+                \\
+            , .{app});
+            try out.flush();
+            return;
         }
     }
 
@@ -87,7 +108,7 @@ pub fn main(init: std.process.Init) !void {
                         try encrypt(
                             arena.allocator(),
                             RPCResponseMessage(struct { version: []const u8 }){
-                                .result = .{ .Ok = .{ .version = "VaultClient 0.1.0" } },
+                                .result = .{ .Ok = .{ .version = app } },
                                 .request_id = req.request_id,
                                 .request_type = req.request_type,
                             },

@@ -71,6 +71,11 @@ pub fn build(b: *std.Build) !void {
         }),
     });
 
+    const manifest = @import("build.zig.zon");
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", manifest.version);
+    exe.root_module.addOptions("build", options);
+
     exe.root_module.linkFramework("CoreFoundation", .{});
     exe.root_module.linkFramework("LocalAuthentication", .{});
     exe.root_module.linkFramework("Security", .{});
