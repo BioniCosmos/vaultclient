@@ -134,7 +134,22 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-const Error = error{ MaxInputSizeExceeded, UnsupportedNoiseProto, NonceMismatch, NonceExhausted, Server, UnsupportedKDF, UnsupportedEncString, MACMismatch, Keychain, CFUnknown, NoUserKey, InvalidUserKey, InvalidAESCiphertext, InvalidPKCS7Padding };
+const Error = error{
+    MaxInputSizeExceeded,
+    UnsupportedNoiseProto,
+    NonceMismatch,
+    NonceExhausted,
+    Server,
+    UnsupportedKDF,
+    UnsupportedEncString,
+    MACMismatch,
+    Keychain,
+    CFUnknown,
+    NoUserKey,
+    InvalidUserKey,
+    InvalidAESCiphertext,
+    InvalidPKCS7Padding,
+};
 const State = struct {
     rx_key: [32]u8 = undefined,
     tx_key: [32]u8 = undefined,
