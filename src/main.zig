@@ -356,7 +356,7 @@ fn decrypt(
 
     try Aes256Gcm.decrypt(req_json, req_json, tag, "", nonce, state.rx_key);
     state.rx_nonce = math.add(u64, state.rx_nonce, 1) catch return Error.NonceExhausted;
-    log.info("> req = {s}", .{req_json});
+    log.debug("> req = {s}", .{req_json});
 
     const req = try json.parseFromSlice(
         RPCRequestMessage,
@@ -369,8 +369,11 @@ fn decrypt(
 
 fn encrypt(allocator: mem.Allocator, res: anytype, state: *State) !Frame {
     const res_json = try json.Stringify.valueAlloc(allocator, res, .{});
-    defer allocator.free(res_json);
-    log.info("< res = {s}", .{res_json});
+    defer {
+        crypto.secureZero(u8, res_json);
+        allocator.free(res_json);
+    }
+    log.debug("< res = {s}", .{res_json});
 
     const nonce = state.tx_nonce;
     var nonce_bytes: [Aes256Gcm.nonce_length]u8 = @splat(0);
@@ -549,6 +552,7 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
     var arena = heap.ArenaAllocator.init(base_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
+    defer crypto.secureZero(u8, in.buffer);
 
     try out.print("self-host server URL: ", .{});
     try out.flush();
