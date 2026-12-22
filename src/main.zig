@@ -414,7 +414,9 @@ const BiometricAuth = struct {
     }
 };
 
-fn readUserKey() ![64]u8 {
+const user_key_base64_len = 88;
+
+fn readUserKey() ![user_key_base64_len]u8 {
     var keys = [_]?*const anyopaque{ c.kSecClass, c.kSecAttrLabel, c.kSecReturnData };
     var values = [_]?*const anyopaque{
         c.kSecClassGenericPassword,
@@ -455,11 +457,11 @@ fn readUserKey() ![64]u8 {
     }
     const item = @as(c.CFDataRef, @ptrCast(item_any));
     const len = c.CFDataGetLength(item);
-    if (len != 64) {
-        log.err("The length of `user_key` is `{}` but not `64`.", .{len});
+    if (len != user_key_base64_len) {
+        log.err("The length of `user_key` is `{}` but not `{}`.", .{ len, user_key_base64_len });
         return Error.InvalidUserKey;
     }
-    var key: [64]u8 = undefined;
+    var key: [user_key_base64_len]u8 = undefined;
     c.CFDataGetBytes(item, c.CFRangeMake(0, len), &key);
     return key;
 }
