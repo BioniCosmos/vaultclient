@@ -88,13 +88,14 @@ pub fn main(init: std.process.Init) !void {
                     );
                 }
                 if (mem.eql(u8, req.request_type, "GetBiometricsStatus")) {
+                    const user_exists = try queryUserKey(req.request.?.user_id);
                     try send(
                         arena.allocator(),
                         out,
                         try encrypt(
                             arena.allocator(),
                             RPCResponseMessage([]const u8){
-                                .result = .{ .Ok = "Available" },
+                                .result = .{ .Ok = if (user_exists) "Available" else "NotEnabled" },
                                 .request_id = req.request_id,
                                 .request_type = req.request_type,
                             },
@@ -111,7 +112,7 @@ pub fn main(init: std.process.Init) !void {
                         log.err("unlock: {s}", .{err});
                         continue;
                     }
-                    var user_key = try readUserKey();
+                    var user_key = try readUserKey(req.request.?.user_id);
                     defer crypto.secureZero(u8, &user_key);
                     try send(
                         arena.allocator(),
@@ -260,6 +261,7 @@ const HandshakeFinishMessage = struct {
 const TransportFrame = struct { payload: []u8, nonce: u64 };
 
 const RPCRequestMessage = struct {
+    request: ?struct { user_id: []const u8 },
     request_id: []const u8,
     request_type: []const u8,
     response_topic: []const u8,
@@ -414,15 +416,65 @@ const BiometricAuth = struct {
     }
 };
 
+fn queryUserKey(id: []const u8) !bool {
+    const account = c.CFStringCreateWithFormat(
+        null,
+        null,
+        c.CFSTR("%.*s_user_biometric"),
+        id.len,
+        id.ptr,
+    );
+    if (account == null) {
+        return Error.CFUnknown;
+    }
+    defer c.CFRelease(account);
+
+    var keys = [_]?*const anyopaque{ c.kSecClass, c.kSecAttrAccount };
+    var values = [_]?*const anyopaque{ c.kSecClassGenericPassword, account };
+    comptime debug.assert(keys.len == values.len);
+    const query = c.CFDictionaryCreate(null, &keys, &values, keys.len, null, null);
+    if (query == null) {
+        return Error.CFUnknown;
+    }
+    defer c.CFRelease(query);
+
+    const status = c.SecItemCopyMatching(query, null);
+    if (status == c.errSecItemNotFound) {
+        return false;
+    }
+    if (status != c.errSecSuccess) {
+        const err = c.SecCopyErrorMessageString(status, c.nil);
+        if (err != null) {
+            defer c.CFRelease(err);
+            var buf: [256]u8 = undefined;
+            if (c.CFStringGetCString(err, &buf, buf.len, c.kCFStringEncodingUTF8) == c.TRUE) {
+                log.err("queryUserKey: {s}", .{mem.sliceTo(&buf, 0)});
+                return Error.Keychain;
+            }
+        }
+        log.err("queryUserKey: {}", .{status});
+        return Error.Keychain;
+    }
+    return true;
+}
+
 const user_key_base64_len = 88;
 
-fn readUserKey() ![user_key_base64_len]u8 {
-    var keys = [_]?*const anyopaque{ c.kSecClass, c.kSecAttrLabel, c.kSecReturnData };
-    var values = [_]?*const anyopaque{
-        c.kSecClassGenericPassword,
-        c.CFSTR("Bitwarden_biometric"),
-        c.kCFBooleanTrue,
-    };
+fn readUserKey(id: []const u8) ![user_key_base64_len]u8 {
+    const account = c.CFStringCreateWithFormat(
+        null,
+        null,
+        c.CFSTR("%.*s_user_biometric"),
+        id.len,
+        id.ptr,
+    );
+    if (account == null) {
+        return Error.CFUnknown;
+    }
+    defer c.CFRelease(account);
+
+    var keys = [_]?*const anyopaque{ c.kSecClass, c.kSecAttrAccount, c.kSecReturnData };
+    var values = [_]?*const anyopaque{ c.kSecClassGenericPassword, account, c.kCFBooleanTrue };
     comptime debug.assert(keys.len == values.len);
     const query = c.CFDictionaryCreate(null, &keys, &values, keys.len, null, null);
     if (query == null) {
