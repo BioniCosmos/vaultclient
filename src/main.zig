@@ -18,8 +18,6 @@ const Sha256 = crypto.hash.sha2.Sha256;
 const c = @import("c");
 const zbor = @import("zbor");
 
-var session_key: [64]u8 = undefined;
-
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena;
     const io = init.io;
