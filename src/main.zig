@@ -56,9 +56,9 @@ pub fn main(init: std.process.Init) !void {
             if (err == Io.Reader.Error.EndOfStream) break else return err;
         log.info("> {s}", .{input});
 
-        const ipc_message = try json.parseFromSlice(IPCMessage, arena.allocator(), input, .{});
+        const ipc_message = try json.parseFromSliceLeaky(IPCMessage, arena.allocator(), input, .{});
         defer _ = arena.reset(.free_all);
-        const item = try zbor.DataItem.new(ipc_message.value.message.payload);
+        const item = try zbor.DataItem.new(ipc_message.message.payload);
         const frame = try zbor.parse(Frame, item, .{ .allocator = arena.allocator() });
         log.info("> frame = {}", .{frame});
 
@@ -358,13 +358,12 @@ fn decrypt(
     state.rx_nonce = math.add(u64, state.rx_nonce, 1) catch return Error.NonceExhausted;
     log.debug("> req = {s}", .{req_json});
 
-    const req = try json.parseFromSlice(
+    return json.parseFromSliceLeaky(
         RPCRequestMessage,
         arena,
         req_json,
         .{ .ignore_unknown_fields = true },
     );
-    return req.value;
 }
 
 fn encrypt(allocator: mem.Allocator, res: anytype, state: *State) !Frame {
@@ -658,12 +657,12 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
 
     var access_key_parts = mem.splitScalar(u8, user.access_token, '.');
     _ = access_key_parts.next();
-    const id = (try json.parseFromSlice(
+    const id = (try json.parseFromSliceLeaky(
         struct { sub: []const u8 },
         allocator,
         try base64Decode(access_key_parts.next().?, null, .{ .allocator = allocator }),
         .{ .ignore_unknown_fields = true },
-    )).value.sub;
+    )).sub;
 
     const user_key_enc_str = user.Key;
     if (user_key_enc_str[0] != '2') {
