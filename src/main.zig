@@ -1,5 +1,6 @@
 const std = @import("std");
 const crypto = std.crypto;
+const debug = std.debug;
 const heap = std.heap;
 const http = std.http;
 const Io = std.Io;
@@ -112,14 +113,15 @@ pub fn main(init: std.process.Init) !void {
                         log.err("unlock: {s}", .{err});
                         continue;
                     }
-                    const user_key = try readUserKey(arena.allocator());
+                    var user_key = try readUserKey();
+                    defer crypto.secureZero(u8, &user_key);
                     try send(
                         arena.allocator(),
                         out,
                         try encrypt(
                             arena.allocator(),
                             RPCResponseMessage(struct { user_key: []const u8 }){
-                                .result = .{ .Ok = .{ .user_key = user_key } },
+                                .result = .{ .Ok = .{ .user_key = &user_key } },
                                 .request_id = req.request_id,
                                 .request_type = req.request_type,
                             },
@@ -145,6 +147,8 @@ const Error = error{
     MACMismatch,
     Keychain,
     CFUnknown,
+    NoUserKey,
+    InvalidUserKey,
 };
 const State = struct {
     rx_key: [32]u8 = undefined,
@@ -410,40 +414,54 @@ const BiometricAuth = struct {
     }
 };
 
-fn readUserKey(allocator: mem.Allocator) ![]const u8 {
+fn readUserKey() ![64]u8 {
     var keys = [_]?*const anyopaque{ c.kSecClass, c.kSecAttrLabel, c.kSecReturnData };
     var values = [_]?*const anyopaque{
         c.kSecClassGenericPassword,
         c.CFSTR("Bitwarden_biometric"),
         c.kCFBooleanTrue,
     };
-    const query = c.CFDictionaryCreate(null, &keys, &values, 3, null, null);
+    comptime debug.assert(keys.len == values.len);
+    const query = c.CFDictionaryCreate(null, &keys, &values, keys.len, null, null);
+    if (query == null) {
+        return Error.CFUnknown;
+    }
     defer c.CFRelease(query);
 
-    var item: c.CFTypeRef = null;
-    defer if (item) |_| {
-        c.CFRelease(item);
-    };
-
-    const status = c.SecItemCopyMatching(query, &item);
+    var item_any: c.CFTypeRef = null;
+    const status = c.SecItemCopyMatching(query, &item_any);
     if (status == c.errSecItemNotFound) {
-        return error.SecretNotFound;
+        log.err("No `user_key` in Keychain. Log in first.", .{});
+        return Error.NoUserKey;
     }
     if (status != c.errSecSuccess) {
         const err = c.SecCopyErrorMessageString(status, c.nil);
-        defer c.CFRelease(err);
-
-        var buf: [256]u8 = undefined;
-        if (c.CFStringGetCString(err, &buf, buf.len, c.kCFStringEncodingUTF8) == c.true) {
-            log.err("readUserKey: {s}", .{mem.sliceTo(&buf, 0)});
-        } else {
-            log.err("readUserKey: {}", .{status});
+        if (err != null) {
+            defer c.CFRelease(err);
+            var buf: [256]u8 = undefined;
+            if (c.CFStringGetCString(err, &buf, buf.len, c.kCFStringEncodingUTF8) == c.TRUE) {
+                log.err("readUserKey: {s}", .{mem.sliceTo(&buf, 0)});
+                return Error.Keychain;
+            }
         }
-
+        log.err("readUserKey: {}", .{status});
         return Error.Keychain;
     }
+    defer c.CFRelease(item_any);
 
-    return allocator.dupe(u8, mem.span(c.CFDataGetBytePtr(@ptrCast(@alignCast(item)))));
+    if (c.CFGetTypeID(item_any) != c.CFDataGetTypeID()) {
+        log.err("The type of the returned Keychain item is not `CFData`.", .{});
+        return Error.InvalidUserKey;
+    }
+    const item = @as(c.CFDataRef, @ptrCast(item_any));
+    const len = c.CFDataGetLength(item);
+    if (len != 64) {
+        log.err("The length of `user_key` is `{}` but not `64`.", .{len});
+        return Error.InvalidUserKey;
+    }
+    var key: [64]u8 = undefined;
+    c.CFDataGetBytes(item, c.CFRangeMake(0, len), &key);
+    return key;
 }
 
 fn addUserKey(id: []const u8, key: []const u8) !void {
@@ -484,6 +502,7 @@ fn addUserKey(id: []const u8, key: []const u8) !void {
         c.CFSTR("Bitwarden_biometric"),
         key_data,
     };
+    comptime debug.assert(keys.len == values.len);
     const attrs = c.CFDictionaryCreate(null, &keys, &values, keys.len, null, null);
     if (attrs == null) {
         return Error.CFUnknown;
