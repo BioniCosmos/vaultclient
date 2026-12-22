@@ -9,6 +9,7 @@ const log = std.log;
 const math = std.math;
 const mem = std.mem;
 const posix = std.posix;
+const process = std.process;
 const Aes256 = crypto.core.aes.Aes256;
 const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
 const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
@@ -32,8 +33,17 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout.interface;
 
     const args = try init.minimal.args.toSlice(arena.allocator());
-    if (args.len > 1 and mem.eql(u8, args[1], "login")) {
-        return login(arena.allocator(), io, out, in);
+    if (args.len > 1) {
+        if (mem.eql(u8, args[1], "login")) {
+            return login(arena.allocator(), io, out, in);
+        }
+        if (mem.eql(u8, args[1], "manifest")) {
+            const home = init.environ_map.get("HOME").?;
+            if (args.len > 2 and (mem.eql(u8, args[2], "-d") or mem.eql(u8, args[2], "--delete"))) {
+                return deleteManifest(arena.allocator(), io, home);
+            }
+            return manifest(arena.allocator(), io, home);
+        }
     }
 
     const startup =
@@ -752,6 +762,36 @@ fn login(base_allocator: mem.Allocator, io: Io, out: *Io.Writer, in: *Io.Reader)
     var user_key_base64 = try base64Encode(user_key[0..len][0..64], .{ .constant_time = true });
     defer crypto.secureZero(u8, &user_key_base64);
     try addUserKey(id, &user_key_base64);
+}
+
+const manifest_file_name = "com.8bit.bitwarden.json";
+const manifest_relative_dir = "Library/Application Support/Google/Chrome/NativeMessagingHosts/";
+
+fn manifestFilePath(allocator: mem.Allocator, home: []const u8) ![]const u8 {
+    return Io.Dir.path.join(allocator, &.{ home, manifest_relative_dir ++ manifest_file_name });
+}
+
+fn manifest(allocator: mem.Allocator, io: Io, home: []const u8) !void {
+    const template = @embedFile(manifest_file_name ++ ".tmpl");
+    const exec_path = try process.executablePathAlloc(io, allocator);
+    defer allocator.free(exec_path);
+
+    const path = try manifestFilePath(allocator, home);
+    defer allocator.free(path);
+    const file = try Io.Dir.createFileAbsolute(io, path, .{});
+    defer file.close(io);
+
+    var buf: [512]u8 = undefined;
+    var writer = file.writer(io, &buf);
+    try writer.interface.print(template, .{exec_path});
+    try writer.flush();
+}
+
+fn deleteManifest(allocator: mem.Allocator, io: Io, home: []const u8) !void {
+    const path = try manifestFilePath(allocator, home);
+    defer allocator.free(path);
+    Io.Dir.deleteFileAbsolute(io, path) catch |e|
+        if (e != Io.Dir.DeleteFileError.FileNotFound) return e;
 }
 
 const Base64Options = struct {
