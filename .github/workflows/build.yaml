@@ -1,0 +1,24 @@
+name: Build
+on:
+  push:
+    tags: ['*']
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  CARGO_TERM_COLOR: always
+  artifact_name: vaultclient-macos-aarch64
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+      - name: Build
+        run: |
+          zig build --release=safe
+          mv zig-out/bin/vaultclient $artifact_name
+      - name: Publish artifacts to GitHub releases
+        run: gh release create -R $GITHUB_REPOSITORY -d --generate-notes $GITHUB_REF_NAME $artifact_name
+        env:
+          GH_TOKEN: ${{ github.token }}
